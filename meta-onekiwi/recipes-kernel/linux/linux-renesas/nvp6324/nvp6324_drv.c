@@ -53,6 +53,89 @@ static unsigned int ahd_fps = 25;
 module_param(ahd_fps, uint, 0644);
 MODULE_PARM_DESC(ahd_fps, "AHD 1080p frame rate of the cameras (25 or 30)");
 
+/*
+ * Per-channel video standard override, e.g. cam_fmt=ahd25,tvi25,ahd25,ahd25
+ * (sysfs: echo ahd25,tvi25,ahd25,ahd25 > .../cam_fmt). Empty or unknown
+ * entries fall back to AHD 1080p (ahd_fps). Applied at stream on. A 720p
+ * standard on the selected channel makes the pad format 1280x720
+ * (see nvp6324_out_size), so set media-ctl / v4l2 to that size.
+ */
+static char *cam_fmt[4];
+module_param_array(cam_fmt, charp, NULL, 0644);
+MODULE_PARM_DESC(cam_fmt, "Per channel standard: ahd25 ahd30 tvi25 tvi30 cvi25 cvi30 ahd720p25 ahd720p30 tvi720p25 tvi720p30 cvi720p25 cvi720p30 ahd720p25ex ahd720p30ex ahd720p25exb ahd720p30exb");
+
+/* Line width of the AHD 720p EX formats (expected 2560; 1280 if the chip scales) */
+static unsigned int out_ex_w = 2560;
+module_param(out_ex_w, uint, 0644);
+MODULE_PARM_DESC(out_ex_w, "Output width reported for ahd720p*ex* standards (2560 or 1280)");
+
+static const struct {
+	const char *name;
+	int fmt;
+} nvp6324_fmts[] = {
+	{ "ahd25", AHD20_1080P_25P },	{ "ahd30", AHD20_1080P_30P },
+	{ "tvi25", TVI_FHD_25P },	{ "tvi30", TVI_FHD_30P },
+	{ "cvi25", CVI_FHD_25P },	{ "cvi30", CVI_FHD_30P },
+	{ "ahd720p25", AHD20_720P_25P }, { "ahd720p30", AHD20_720P_30P },
+	{ "tvi720p25", TVI_HD_25P },	{ "tvi720p30", TVI_HD_30P },
+	{ "cvi720p25", CVI_HD_25P },	{ "cvi720p30", CVI_HD_30P },
+	/* AHD 720p "EX" (2x horizontal samples, 2560x720) and B-type colour */
+	{ "ahd720p25ex", AHD20_720P_25P_EX },	{ "ahd720p30ex", AHD20_720P_30P_EX },
+	{ "ahd720p25exb", AHD20_720P_25P_EX_Btype }, { "ahd720p30exb", AHD20_720P_30P_EX_Btype },
+};
+
+static int nvp6324_ch_fmt(unsigned int ch, const char **name)
+{
+	int i;
+
+	if (cam_fmt[ch] && cam_fmt[ch][0]) {
+		for (i = 0; i < ARRAY_SIZE(nvp6324_fmts); i++) {
+			if (sysfs_streq(cam_fmt[ch], nvp6324_fmts[i].name)) {
+				*name = nvp6324_fmts[i].name;
+				return nvp6324_fmts[i].fmt;
+			}
+		}
+	}
+	*name = ahd_fps == 30 ? "ahd30" : "ahd25";
+	return ahd_fps == 30 ? AHD20_1080P_30P : AHD20_1080P_25P;
+}
+
+/*
+ * Output size of the selected channel: the MIPI TX uses auto byte count, so
+ * a 720p camera arrives as 1280x720 and the CRU must be set to that size
+ * (otherwise it drops every frame). channel 4 (all) reports 1080p.
+ */
+static void nvp6324_out_size(u32 *w, u32 *h)
+{
+	const char *name;
+	int fmt;
+
+	*w = NVP6324_WIDTH;
+	*h = NVP6324_HEIGHT;
+	if (channel > 3)
+		return;
+	fmt = nvp6324_ch_fmt(channel, &name);
+	if (fmt == AHD20_720P_25P || fmt == AHD20_720P_30P ||
+	    fmt == TVI_HD_25P || fmt == TVI_HD_30P ||
+	    fmt == CVI_HD_25P || fmt == CVI_HD_30P) {
+		*w = 1280;
+		*h = 720;
+	} else if (fmt == AHD20_720P_25P_EX || fmt == AHD20_720P_30P_EX ||
+		   fmt == AHD20_720P_25P_EX_Btype || fmt == AHD20_720P_30P_EX_Btype) {
+		*w = out_ex_w;
+		*h = 720;
+	}
+}
+
+/*
+ * MIPI TX PLL override for the link-rate sweep: (Bank21 0x40 << 8) | 0x41,
+ * 0 = NVP6324_PLL_0x40/0x41 (~829 Mbps). With 0x41 = 0x00 the rate is about
+ * 0x40 * 6.9 Mbps (vendor 0xB4 = 1242). Set rzg2l_csi2 force_mbps to match.
+ */
+static unsigned int mipi_pll;
+module_param(mipi_pll, uint, 0644);
+MODULE_PARM_DESC(mipi_pll, "MIPI PLL (0x40 << 8 | 0x41), e.g. 0xB400 = 1242 Mbps, 0 = default 0xDC10");
+
 static bool cont_clk;
 module_param(cont_clk, bool, 0644);
 MODULE_PARM_DESC(cont_clk, "MIPI continuous clock (default: non-continuous, vendor setting)");
@@ -179,8 +262,8 @@ static void nvp6324_mipi_tx_init(void)
 	nvp6324_i2c_write(0, 0xFF, 0x21);
 
 	/* MIPI PLL: ~829 Mbps (vendor 1080P set 0xB4/0x00 = 1242 Mbps) */
-	nvp6324_i2c_write(0, 0x40, NVP6324_PLL_0x40);
-	nvp6324_i2c_write(0, 0x41, NVP6324_PLL_0x41);
+	nvp6324_i2c_write(0, 0x40, mipi_pll ? (mipi_pll >> 8) & 0xFF : NVP6324_PLL_0x40);
+	nvp6324_i2c_write(0, 0x41, mipi_pll ? mipi_pll & 0xFF : NVP6324_PLL_0x41);
 	nvp6324_i2c_write(0, 0x42, 0x03);
 	nvp6324_i2c_write(0, 0x43, 0x43);
 
@@ -261,7 +344,7 @@ static int nvp6324_hw_start(struct nvp6324 *nvp)
 {
 	struct device *dev = &nvp->client->dev;
 	unsigned int ch = channel;
-	int fmt = ahd_fps == 30 ? AHD20_1080P_30P : AHD20_1080P_25P;
+	const char *fmt_name[4];
 	u8 novid;
 	int i;
 
@@ -277,7 +360,7 @@ static int nvp6324_hw_start(struct nvp6324 *nvp)
 	for (i = 0; i < 4; i++) {
 		video_input_init vin = {
 			.ch = i,
-			.format = fmt,
+			.format = nvp6324_ch_fmt(i, &fmt_name[i]),
 			.input = SINGLE_ENDED,
 			.interface = YUV_422,
 		};
@@ -316,12 +399,22 @@ static int nvp6324_hw_start(struct nvp6324 *nvp)
 	novid = nvp_read(0x00, 0xA0);
 	nvp6324_i2c_write(0, 0xFF, 0x00);
 
+	{
+		u32 w, h;
+
+		nvp6324_out_size(&w, &h);
+		dev_info(dev, "output %ux%u (follows channel + cam_fmt), MIPI PLL 0x40/0x41 = 0x%02x/0x%02x%s\n",
+			 w, h, nvp_read(0x21, 0x40), nvp_read(0x21, 0x41),
+			 mipi_pll ? " (mipi_pll)" : "");
+	}
 	dev_info(dev, "stream on: ch%u, 1080p%u, %s, %s clock, %u lanes @%lld Mbps%s, NOVID=0x%02x ARB=0x%02x\n",
 		 ch, ahd_fps == 30 ? 30 : 25, vendor_vc ? "auto VC = ch" : "MANUAL VC (broken for ch 1..3)",
 		 cont_clk ? "continuous" : "non-continuous", mipi_lanes,
 		 NVP6324_LINK_FREQ * 2 / 1000000,
 		 test_pattern ? ", TEST PATTERN" : "",
 		 novid, nvp_read(0x20, 0x00));
+	dev_info(dev, "standards: Cam1=%s Cam2=%s Cam3=%s Cam4=%s\n",
+		 fmt_name[0], fmt_name[1], fmt_name[2], fmt_name[3]);
 	nvp6324_i2c_write(0, 0xFF, 0x00);
 
 	return 0;
@@ -379,17 +472,22 @@ static int nvp6324_enum_frame_size(struct v4l2_subdev *sd,
 	if (fse->index || fse->code != MEDIA_BUS_FMT_UYVY8_2X8)
 		return -EINVAL;
 
-	fse->min_width = fse->max_width = NVP6324_WIDTH;
-	fse->min_height = fse->max_height = NVP6324_HEIGHT;
+	nvp6324_out_size(&fse->max_width, &fse->max_height);
+	fse->min_width = fse->max_width;
+	fse->min_height = fse->max_height;
 	return 0;
 }
 
-/* The output format is fixed: get and set both return it */
+/*
+ * The output format follows channel + cam_fmt (1080p, or 1280x720 for a
+ * 720p standard): get and set both return it.
+ */
 static int nvp6324_get_fmt(struct v4l2_subdev *sd,
 			   struct v4l2_subdev_pad_config *cfg,
 			   struct v4l2_subdev_format *fmt)
 {
 	fmt->format = to_nvp6324(sd)->fmt;
+	nvp6324_out_size(&fmt->format.width, &fmt->format.height);
 	return 0;
 }
 

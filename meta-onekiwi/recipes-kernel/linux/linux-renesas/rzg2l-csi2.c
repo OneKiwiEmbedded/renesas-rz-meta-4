@@ -148,6 +148,20 @@ static uint data_lanes;
 module_param(data_lanes, uint, 0644);
 MODULE_PARM_DESC(data_lanes, "Data lane count override (1/2/4), 0 = DT");
 
+/*
+ * Link-rate sweep for the NVP6324 4-camera mode: force_mbps overrides the
+ * rate computed from the sensor PIXEL_RATE (HS-settle table + MCT2 skew/clk
+ * counts follow it), rx_deskew turns the RX deskew function on.
+ * Both are read at every stream start.
+ */
+static uint rzg2l_csi2_force_mbps;
+module_param_named(force_mbps, rzg2l_csi2_force_mbps, uint, 0644);
+MODULE_PARM_DESC(force_mbps, "RX lane rate in Mbps used for HS-settle/MCT2, 0 = from sensor PIXEL_RATE");
+
+static bool rx_deskew;
+module_param(rx_deskew, bool, 0644);
+MODULE_PARM_DESC(rx_deskew, "Enable D-PHY RX deskew (default off: NVP6324 sends no deskew bursts)");
+
 enum mipi_csi2_dphy_type {
 	MIPI_CSI2_DPHY_RZ_G2L,
 	MIPI_CSI2_DPHY_RZ_V2H,
@@ -415,8 +429,12 @@ static int rzg2l_csi2_dphy_setting(struct rzg2l_csi2 *priv, bool on)
 			 * ONEKIWI: NVP6324 (D-PHY v1.1) never sends deskew
 			 * calibration bursts, so keep RX deskew off.
 			 */
-			rzg2l_csi2_clr(priv, DPHY_S_DPHYCTL_MSB,
-				       DPHY_S_DPHYCTL_MSB_DESKEW);
+			if (rx_deskew)
+				rzg2l_csi2_set(priv, DPHY_S_DPHYCTL_MSB,
+					       DPHY_S_DPHYCTL_MSB_DESKEW);
+			else
+				rzg2l_csi2_clr(priv, DPHY_S_DPHYCTL_MSB,
+					       DPHY_S_DPHYCTL_MSB_DESKEW);
 			if (priv->hsfreq > 1500)
 				rzg2l_csi2_set(priv, DPHY_B_DPHYCTL_MSB,
 					       DPHY_B_DPHYCTL_MSB_DPHY_DC_CONTROL);
@@ -496,6 +514,8 @@ int rzg2l_cru_init_csi_dphy(struct v4l2_subdev *sd, uint force_mbps)
 	/* Code is validated in set_fmt. */
 	if (force_mbps)
 		priv->hsfreq = force_mbps;
+	else if (rzg2l_csi2_force_mbps)
+		priv->hsfreq = rzg2l_csi2_force_mbps;
 	else {
 		format = rzg2l_csi2_code_to_fmt(priv->mf.code);
 		mbps = rzg2l_csi2_calc_mbps(priv, format->bpp);
@@ -571,8 +591,10 @@ static int rzg2l_csi2_start(struct rzg2l_csi2 *priv)
 	if (lane_map)
 		rzg2l_csi2_write(priv, CSI2_LANE_MAP, lane_map);
 
-	dev_info(priv->dev, "start: %u lanes, %lu Mbps, SWAPCTL=0x%02x, LANE_MAP=0x%08x\n",
-		 priv->lanes, priv->hsfreq, rzg2l_csi2_read(priv, DPHY_SWAPCTL),
+	dev_info(priv->dev, "start: %u lanes, %lu Mbps%s, deskew %s, S_TIMCTL=0x%04x, MCT2=0x%08x, SWAPCTL=0x%02x, LANE_MAP=0x%08x\n",
+		 priv->lanes, priv->hsfreq, rzg2l_csi2_force_mbps ? " (forced)" : "",
+		 rx_deskew ? "on" : "off", rzg2l_csi2_read(priv, S_TIMCTL),
+		 rzg2l_csi2_read(priv, CSI2nMCT2), rzg2l_csi2_read(priv, DPHY_SWAPCTL),
 		 rzg2l_csi2_read(priv, CSI2_LANE_MAP));
 
 	/* Enable LINK reception */
