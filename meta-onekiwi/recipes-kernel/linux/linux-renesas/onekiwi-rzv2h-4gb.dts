@@ -656,7 +656,7 @@
 			nvp6324_to_csi20: endpoint {
 				clock-lanes = <0>;
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <414500000>;	/* ~829 Mbps/lane (1242 has lane 2/3 skew errors) */
+				link-frequencies = /bits/ 64 <538000000>;	/* ~1076 Mbps/lane: 4 cameras need >1000, 1159+ has lane 2/3 errors */
 				remote-endpoint = <&csi20_in>;
 			};
 		};

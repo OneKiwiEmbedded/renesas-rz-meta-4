@@ -226,6 +226,35 @@ static bool full_bypass = true;
 module_param(full_bypass, bool, 0644);
 MODULE_PARM_DESC(full_bypass, "V2H image converter full bypass (Y) or image processing (N)");
 
+/*
+ * ONEKIWI NVP6324 4-camera capture: svc_count = N (2..4) makes the image
+ * converter take VC0..VC(N-1) as SVC0..SVC(N-1) (ICnSVCNUM = N-1,
+ * ICnSVC = 0x3210) and the AXI master writes SVCy at MB + y * sizeimage
+ * (AMnSVCAOFL). Re-uses the BSP "exposure" (HDR) multiplier, so each V4L2
+ * buffer holds N frames of the negotiated format back to back
+ * (1920x1080 YUYV: bytesused = N * 4147200, camera n at n * 4147200).
+ * Read at REQBUFS / stream start; 1 = single VC (vc_select). Full bypass only.
+ */
+static unsigned int svc_count = 1;
+module_param(svc_count, uint, 0644);
+MODULE_PARM_DESC(svc_count, "Number of VCs captured into one buffer (1 = vc_select only, 4 = VC0..3 stacked)");
+
+/*
+ * AMnAXIATTR.AXILEN: max AXI-VD burst length - 1 (HW manual: 8 = standard,
+ * 0xF = 16 bursts). The BSP forces 6 (tuned for e-CAM22). With 4 VCs at
+ * once a too-short burst may not drain the 16 KB FIFO-VD fast enough.
+ */
+static unsigned int axilen = 6;
+module_param(axilen, uint, 0644);
+MODULE_PARM_DESC(axilen, "AMnAXIATTR.AXILEN 0..15 (bursts - 1), BSP 6, manual standard 8");
+
+static unsigned int rzg2l_cru_svc_count(struct rzg2l_cru_dev *cru)
+{
+	if (cru->sensor_settings.is_hdr || cru->info->type != RZ_CRU_V2H)
+		return cru->exposure;
+	return clamp(svc_count, 1U, 4U);
+}
+
 struct rzg2l_cru_buffer {
 	struct vb2_v4l2_buffer vb;
 	struct list_head list;
@@ -260,6 +289,20 @@ static int frame_skip[CRU_CHANNEL_MAX];
 static u32 amnmbxaddrl[CRU_CHANNEL_MAX][HW_BUFFER_MAX];
 static u32 amnmbxaddrh[CRU_CHANNEL_MAX][HW_BUFFER_MAX];
 
+/*
+ * ONEKIWI multi-VC (svc_count > 1) completion tracking.
+ * Measured on V2H: every SVC has its OWN memory-bank pointer and advances
+ * MB1 -> MB2 -> ... at its own frame end, so with unsynchronised cameras
+ * SVC0 may be writing bank 2 while SVC2 is still in bank 1. A bank holds a
+ * full 4-camera set only once every SVC has finished its frame in it.
+ * IVTy+1 is used per SVC y: it points at the last 32-byte burst of SVCy's
+ * region in the bank SVCy is writing (multi_bank[y]); when it fires, SVCy
+ * is done with that bank and IVT is moved to the next bank. The bank is
+ * handed to userspace when all SVCs have completed it (multi_done == mask).
+ */
+static u32 multi_bank[CRU_CHANNEL_MAX][4];
+static u32 multi_done[CRU_CHANNEL_MAX][HW_BUFFER_MAX];
+
 #define to_buf_list(vb2_buffer) (&container_of(vb2_buffer, \
 						struct rzg2l_cru_buffer, \
 						vb)->list)
@@ -286,6 +329,8 @@ static u32 rzg2l_cru_read(struct rzg2l_cru_dev *cru, u32 offset)
 	return ioread32(cru->base + cru->info->regs[offset].offset);
 }
 
+static void rzg2l_cru_multi_set_ivt(struct rzg2l_cru_dev *cru, u32 svc);
+
 static void rzg2l_cru_set_mb(struct rzg2l_cru_dev *cru,
 			     u32 bank, u32 low, u32 high)
 {
@@ -294,6 +339,22 @@ static void rzg2l_cru_set_mb(struct rzg2l_cru_dev *cru,
 	iowrite32(high,
 		  cru->base + cru->info->regs[AMnMB1ADDRH].offset + (bank) * 8);
 #ifndef CONFIG_VIDEO_RZG2L_CRU_IMAGE_PROCESSOR
+	/*
+	 * multi-VC: the bank address changed (scratch -> queued buffer, buffer
+	 * -> next buffer, retry restore): re-aim the IVT of every SVC that is
+	 * currently writing this bank, or it would wait on the old address.
+	 */
+	if (cru->exposure > 1) {
+		u32 svc;
+
+		for (svc = 0; svc < cru->exposure && svc < 4; svc++)
+			if (multi_bank[cru->id][svc] == bank)
+				rzg2l_cru_multi_set_ivt(cru, svc);
+	}
+#endif
+#ifndef CONFIG_VIDEO_RZG2L_CRU_IMAGE_PROCESSOR
+	/* multi-VC: IVTs follow the SVCs, not the banks (rzg2l_cru_multi_set_ivt) */
+	if (cru->exposure <= 1)
 	{
 		/*
 		 * ONEKIWI: the write-end event fires when video data is written
@@ -319,6 +380,48 @@ static void rzg2l_cru_get_mb(struct rzg2l_cru_dev *cru,
 			cru->info->regs[AMnMB1ADDRL].offset + bank * 8);
 	*high = ioread32(cru->base +
 			 cru->info->regs[AMnMB1ADDRH].offset + bank * 8);
+}
+
+/* multi-VC: point IVT(svc + 1) at the end of SVC svc's frame in its current bank */
+static void rzg2l_cru_multi_set_ivt(struct rzg2l_cru_dev *cru, u32 svc)
+{
+	u32 bank = multi_bank[cru->id][svc];
+	u32 low, high;
+	dma_addr_t addr;
+
+	rzg2l_cru_get_mb(cru, bank, &low, &high);
+	addr = (((dma_addr_t)high << 32) | low) +
+	       (dma_addr_t)cru->format.sizeimage * (svc + 1) - 0x20;
+	iowrite32(lower_32_bits(addr),
+		  cru->base + cru->info->regs[AMnIVT0ADDRL].offset + (svc + 1) * 8);
+	iowrite32(upper_32_bits(addr),
+		  cru->base + cru->info->regs[AMnIVT0ADDRH].offset + (svc + 1) * 8);
+}
+
+/* multi-VC: some SVC is writing (or has partly written) this bank */
+static bool rzg2l_cru_multi_bank_busy(struct rzg2l_cru_dev *cru, u32 bank)
+{
+	u32 svc;
+
+	if (multi_done[cru->id][bank])
+		return true;
+	for (svc = 0; svc < cru->exposure && svc < 4; svc++)
+		if (multi_bank[cru->id][svc] == bank)
+			return true;
+	return false;
+}
+
+static void rzg2l_cru_multi_init(struct rzg2l_cru_dev *cru)
+{
+	u32 i;
+
+	for (i = 0; i < HW_BUFFER_MAX; i++)
+		multi_done[cru->id][i] = 0;
+	for (i = 0; i < 4; i++) {
+		multi_bank[cru->id][i] = 0;
+		if (i < cru->exposure)
+			rzg2l_cru_multi_set_ivt(cru, i);
+	}
 }
 
 /* Need to hold qlock before calling */
@@ -348,6 +451,9 @@ static int rzg2l_cru_queue_setup(struct vb2_queue *vq, unsigned int *nbuffers,
 
 {
 	struct rzg2l_cru_dev *cru = vb2_get_drv_priv(vq);
+
+	/* ONEKIWI: buffer holds svc_count frames (see svc_count) */
+	cru->exposure = rzg2l_cru_svc_count(cru);
 
 	/* Make sure the image size is large enough. */
 	if (*nplanes)
@@ -388,6 +494,13 @@ static void rzg2l_cru_buffer_queue(struct vb2_buffer *vb)
 
 	if (cru->state == RUNNING) {
 		for (i = 0; i < cru->num_buf; i++) {
+			/*
+			 * multi-VC: never swap the buffer of a bank some SVC is
+			 * still writing (its frame would be split); such a bank
+			 * gets a new buffer when it is completed in the IRQ.
+			 */
+			if (cru->exposure > 1 && rzg2l_cru_multi_bank_busy(cru, i))
+				continue;
 			if (cru->queue_buf[i] == NULL && !list_empty(&cru->buf_list)) {
 				rzg2l_cru_fill_hw_slot(cru, i);
 				break;
@@ -578,6 +691,11 @@ static int rzg2l_cru_initialize_axi(struct rzg2l_cru_dev *cru)
 			rzg2l_cru_fill_hw_slot(cru, slot);
 	}
 
+#ifndef CONFIG_VIDEO_RZG2L_CRU_IMAGE_PROCESSOR
+	if (cru->exposure > 1)
+		rzg2l_cru_multi_init(cru);
+#endif
+
 	if (cru->info->type == RZ_CRU_V2H) {
 		u32 stride;
 
@@ -594,7 +712,7 @@ static int rzg2l_cru_initialize_axi(struct rzg2l_cru_dev *cru)
 
 	/* Set AXI burst max length for e-CAM22_CURZH */
 	reg = rzg2l_cru_read(cru, AMnAXIATTR) & ~AMnAXIATTR_AXILEN;
-	rzg2l_cru_write(cru, AMnAXIATTR, reg | 0x6);
+	rzg2l_cru_write(cru, AMnAXIATTR, reg | (axilen & 0xF));
 
 	return 0;
 }
@@ -687,7 +805,16 @@ static void rzg2l_cru_csi2_setup(struct rzg2l_cru_dev *cru)
 	else if (cru->sensor_settings.is_hdr)
 		rzg2l_cru_write(cru, ICnSVC,
 			ICnSVC_SVC0(1) | ICnSVC_SVC1(0) | ICnSVC_SVC2(2) | ICnSVC_SVC3(3));
-	else {
+	else if (cru->exposure > 1) {
+		/* ONEKIWI multi-VC: SVCy = VCy, written at MB + y * sizeimage */
+		rzg2l_cru_write(cru, ICnSVC,
+			ICnSVC_SVC0(0) | ICnSVC_SVC1(1) | ICnSVC_SVC2(2) | ICnSVC_SVC3(3));
+		cru_info(cru, "multi-VC: %u VCs (VC0..%u) -> 1 buffer of %u x %u bytes, SVCAOFL=0x%08x, AXIATTR=0x%08x, %s\n",
+			 cru->exposure, cru->exposure - 1, cru->exposure,
+			 cru->format.sizeimage, rzg2l_cru_read(cru, AMnSVCAOFL),
+			 rzg2l_cru_read(cru, AMnAXIATTR),
+			 full_bypass ? "full bypass" : "image processing");
+	} else {
 		/* SVC0 = vc_select, SVC1..3 = the other VCs (no duplicates allowed) */
 		unsigned int vc = vc_select & 3, svc = vc, n = 1, i;
 
@@ -699,8 +826,12 @@ static void rzg2l_cru_csi2_setup(struct rzg2l_cru_dev *cru)
 	}
 
 	rzg2l_cru_write(cru, icnmc_regs, icnmc);
-	if (cru->info->type != RZ_CRU_G2L && cru->exposure == 2)
+	if (cru->info->type != RZ_CRU_G2L && cru->exposure >= 2)
 		rzg2l_cru_write(cru, ICnIPMC_C1, icnmc);
+	if (cru->info->type != RZ_CRU_G2L && cru->exposure >= 3)
+		rzg2l_cru_write(cru, ICnIPMC_C2, icnmc);
+	if (cru->info->type != RZ_CRU_G2L && cru->exposure >= 4)
+		rzg2l_cru_write(cru, ICnIPMC_C3, icnmc);
 }
 
 static void rzg2l_cru_parallel_setup(struct rzg2l_cru_dev *cru)
@@ -948,18 +1079,36 @@ static int rzg2l_cru_initialize_image_conv(struct rzg2l_cru_dev *cru)
 #endif
 			/* Image processing path: YUV422 must not also be a non-image type */
 			if (!full_bypass) {
+				/*
+				 * Clipping (1-based, inclusive): whole frame, same window
+				 * for every used SVC (multi-VC). ICnSLPrC_Cy at C0 0x20C,
+				 * C1 0x28C, C2 0x2A0, C3 0x2B4 (SL, EL, SP, EP at +0/4/8/C).
+				 */
+				static const u32 clip_base[4] = { 0x20C, 0x28C, 0x2A0, 0x2B4 };
+				unsigned int c;
+
 				nipdt_l = nipdt_h = 0;
-				/* Clipping (1-based, inclusive): whole frame. V2H offsets 0x20C..0x218 */
-				iowrite32(1, cru->base + 0x20C);			/* ICnSLPrC_C0 */
-				iowrite32(cru->format.height, cru->base + 0x210);	/* ICnELPrC_C0 */
-				iowrite32(1, cru->base + 0x214);			/* ICnSPPrC_C0 */
-				iowrite32(cru->format.width, cru->base + 0x218);	/* ICnEPPrC_C0 */
+				for (c = 0; c < cru->exposure && c < 4; c++) {
+					iowrite32(1, cru->base + clip_base[c]);
+					iowrite32(cru->format.height, cru->base + clip_base[c] + 4);
+					iowrite32(1, cru->base + clip_base[c] + 8);
+					iowrite32(cru->format.width, cru->base + clip_base[c] + 0xC);
+				}
 			}
 			rzg2l_cru_write(cru, ICnNIPDT_C0L, nipdt_l);
 			rzg2l_cru_write(cru, ICnNIPDT_C0H, nipdt_h);
-			if (cru->exposure == 2) {
+			/* Full bypass: every used SVC needs the data type (multi-VC) */
+			if (cru->exposure >= 2) {
 				rzg2l_cru_write(cru, ICnNIPDT_C1L, nipdt_l);
 				rzg2l_cru_write(cru, ICnNIPDT_C1H, nipdt_h);
+			}
+			if (cru->exposure >= 3) {
+				rzg2l_cru_write(cru, ICnNIPDT_C2L, nipdt_l);
+				rzg2l_cru_write(cru, ICnNIPDT_C2H, nipdt_h);
+			}
+			if (cru->exposure >= 4) {
+				rzg2l_cru_write(cru, ICnNIPDT_C3L, nipdt_l);
+				rzg2l_cru_write(cru, ICnNIPDT_C3H, nipdt_h);
 			}
 		}
 #endif
@@ -980,8 +1129,12 @@ static int rzg2l_cru_initialize_image_conv(struct rzg2l_cru_dev *cru)
 		return -ENOEXEC;
 	}
 	rzg2l_cru_write(cru, icnmc_regs, icnmc_value);
-	if (cru->info->type != RZ_CRU_G2L && cru->exposure == 2)
+	if (cru->info->type != RZ_CRU_G2L && cru->exposure >= 2)
 		rzg2l_cru_write(cru, ICnIPMC_C1, icnmc_value);
+	if (cru->info->type != RZ_CRU_G2L && cru->exposure >= 3)
+		rzg2l_cru_write(cru, ICnIPMC_C2, icnmc_value);
+	if (cru->info->type != RZ_CRU_G2L && cru->exposure >= 4)
+		rzg2l_cru_write(cru, ICnIPMC_C3, icnmc_value);
 
 	/* Set output data format */
 	rzg2l_cru_write(cru, ICnDMR, icndmr);
@@ -1565,6 +1718,45 @@ static irqreturn_t rzv2h_cru_vsd_addr_wend_irq(int irq, void *data)
 	irq_status = rzg2l_cru_read(cru, CRUnINTS2);
 	if (!(irq_status))
 		goto done;
+
+	/* ONEKIWI multi-VC: IVT(y + 1) fires when SVC y finished its bank */
+	if (cru->exposure > 1) {
+		u32 svc, bank, full = (1U << cru->exposure) - 1;
+
+		rzg2l_cru_write(cru, CRUnINTS2, irq_status);
+		for (svc = 0; svc < cru->exposure; svc++) {
+			if (!(irq_status & (0x00020000 << svc)))
+				continue;
+			bank = multi_bank[cru->id][svc];
+			multi_done[cru->id][bank] |= 1U << svc;
+			multi_bank[cru->id][svc] = (bank + 1) % cru->num_buf;
+			rzg2l_cru_multi_set_ivt(cru, svc);
+			handled = 1;
+
+			if (multi_done[cru->id][bank] != full)
+				continue;
+			/* every camera has a complete frame in this bank */
+			multi_done[cru->id][bank] = 0;
+			if (cru->state == STARTING) {
+				cru_dbg(cru, "Capture start synced (multi-VC)!\n");
+				cru->state = RUNNING;
+			}
+			if (cru->queue_buf[bank]) {
+				cru->queue_buf[bank]->field = cru->format.field;
+				cru->queue_buf[bank]->sequence = cru->sequence;
+				cru->queue_buf[bank]->vb2_buf.timestamp = ktime_get_ns();
+				vb2_buffer_done(&cru->queue_buf[bank]->vb2_buf,
+						VB2_BUF_STATE_DONE);
+				if (cru->callbacks.frame_end)
+					cru->callbacks.frame_end(cru->ctx_id,
+						cru->queue_buf[bank]->vb2_buf.timestamp, 0);
+				cru->queue_buf[bank] = NULL;
+			}
+			cru->sequence++;
+			rzg2l_cru_fill_hw_slot(cru, bank);
+		}
+		goto done;
+	}
 
 	for (i = 0; i < cru->num_buf; ++i) {
 		if (irq_status & (0x00020000 << i)) {

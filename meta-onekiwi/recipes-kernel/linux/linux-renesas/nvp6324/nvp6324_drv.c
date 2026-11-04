@@ -9,7 +9,7 @@
  * the N4 datasheet (Bank 0x20 arbiter, Bank 0x21 MIPI TX).
  *
  * Output: one AHD channel (module param "channel") on CSI-2 VC0,
- * 1920x1080 UYVY (DT 0x1E), 4 data lanes, 1242 Mbps/lane.
+ * 1920x1080 UYVY (DT 0x1E), 4 data lanes, ~1076 Mbps/lane (4 cameras on VC 0..3).
  */
 
 #include <linux/clk.h>
@@ -32,17 +32,19 @@
 #define NVP6324_HEIGHT			1080
 #define NVP6324_LANES			4
 /*
- * MIPI PLL Bank21 0x40/0x41: vendor 0xB4/0x00 = 1242 Mbps/lane gives ErrSotHS
- * on data lanes 2/3 of the V2H receiver (lane-to-lane skew); 0x90/0x00
- * (~979 Mbps) is marginal (errors on some boots). 0xDC/0x10 is the vendor
- * "720P" PLL, ~829 Mbps/lane (measured from the HS duty cycle): clean on all
- * 4 lanes, ~21 fps delivered in the sweep.
+ * MIPI PLL Bank21 0x40/0x41 (0x41 = 0: rate ~ 0x40 * 6.9 Mbps/lane).
+ * 4 cameras at once (ARB 0xFF, nvp_link4.sh / nvp_link4long.sh, 2026-11-04):
+ *   829..994 Mbps : not enough bandwidth, arbiter collisions, frames dropped
+ *   1049..1104    : clean, 25 fps on every VC, no collisions, DLST 0
+ *   1159 / 1242   : ErrSotHS on lane 3 / lanes 2+3
+ * Default = middle of the clean window: 0x9C/0x00 ~1076 Mbps/lane.
+ * (Old single-camera default was 0xDC/0x10 ~829 Mbps; mipi_pll overrides.)
  */
-#define NVP6324_PLL_0x40		0xDC
-#define NVP6324_PLL_0x41		0x10
-#define NVP6324_LINK_FREQ		414500000LL	/* ~829 Mbps DDR */
-/* pixel_rate = link_rate * lanes / bpp = 829M * 4 / 16 -> RX hssettle 18 */
-#define NVP6324_PIXEL_RATE		207250000LL
+#define NVP6324_PLL_0x40		0x9C
+#define NVP6324_PLL_0x41		0x00
+#define NVP6324_LINK_FREQ		538000000LL	/* ~1076 Mbps DDR */
+/* pixel_rate = link_rate * lanes / bpp = 1076M * 4 / 16 -> RX hssettle 0x17 */
+#define NVP6324_PIXEL_RATE		269000000LL
 #define NVP6324_LINE_BYTES		(NVP6324_WIDTH * 2)
 
 static unsigned int channel;
@@ -129,12 +131,12 @@ static void nvp6324_out_size(u32 *w, u32 *h)
 
 /*
  * MIPI TX PLL override for the link-rate sweep: (Bank21 0x40 << 8) | 0x41,
- * 0 = NVP6324_PLL_0x40/0x41 (~829 Mbps). With 0x41 = 0x00 the rate is about
+ * 0 = NVP6324_PLL_0x40/0x41 (~1076 Mbps). With 0x41 = 0x00 the rate is about
  * 0x40 * 6.9 Mbps (vendor 0xB4 = 1242). Set rzg2l_csi2 force_mbps to match.
  */
 static unsigned int mipi_pll;
 module_param(mipi_pll, uint, 0644);
-MODULE_PARM_DESC(mipi_pll, "MIPI PLL (0x40 << 8 | 0x41), e.g. 0xB400 = 1242 Mbps, 0 = default 0xDC10");
+MODULE_PARM_DESC(mipi_pll, "MIPI PLL (0x40 << 8 | 0x41), e.g. 0xB400 = 1242 Mbps, 0 = default 0x9C00 (~1076)");
 
 static bool cont_clk;
 module_param(cont_clk, bool, 0644);
@@ -261,7 +263,7 @@ static void nvp6324_mipi_tx_init(void)
 
 	nvp6324_i2c_write(0, 0xFF, 0x21);
 
-	/* MIPI PLL: ~829 Mbps (vendor 1080P set 0xB4/0x00 = 1242 Mbps) */
+	/* MIPI PLL: default ~1076 Mbps (vendor 1080P set 0xB4/0x00 = 1242 Mbps) */
 	nvp6324_i2c_write(0, 0x40, mipi_pll ? (mipi_pll >> 8) & 0xFF : NVP6324_PLL_0x40);
 	nvp6324_i2c_write(0, 0x41, mipi_pll ? mipi_pll & 0xFF : NVP6324_PLL_0x41);
 	nvp6324_i2c_write(0, 0x42, 0x03);
