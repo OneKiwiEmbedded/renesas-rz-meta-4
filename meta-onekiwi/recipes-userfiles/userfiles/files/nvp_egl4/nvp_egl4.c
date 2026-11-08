@@ -39,7 +39,13 @@
 #define CAM_PITCH	(CAM_W * 2)
 #define CAM_BYTES	(CAM_PITCH * CAM_H)	/* 4147200 */
 #define NCAM		4
-#define NBUF		4
+/*
+ * The CRU cycles 4 memory banks (one per V4L2 slot) and this program keeps
+ * up to 2 buffers (shown + being drawn). With only 4 buffers a bank falls back
+ * to the scratch buffer and 1 frame in 4 is lost (measured 18.75 = 25 * 3/4
+ * fps at any window size), so ask for 4 + 2.
+ */
+#define NBUF		6
 
 #ifndef DRM_FORMAT_YUYV
 #define DRM_FORMAT_YUYV	(('Y') | ('U' << 8) | ('Y' << 16) | ((unsigned)'V' << 24))
