@@ -29,7 +29,7 @@ Board support for the OneKiwi RZ/V2H SOM on top of Renesas `meta-rz-bsp` / `meta
 | `recipes-kernel/linux/linux-renesas_6.1.bbappend` | Kernel source for OneKiwi boards |
 | `recipes-bsp/u-boot/u-boot_2024.07.bbappend` | U-Boot source for OneKiwi boards |
 | `recipes-bsp/trusted-firmware-a/trusted-firmware-a_2.10.bbappend` | TF-A source for OneKiwi boards (`TFA_BOARD` is set in the machine conf: 4GB `onekiwi_8gb`, 8GB `evk_1`) |
-| `dynamic-layers/meta-rz-isp/` | Allow the meta-rz-isp recipes on OneKiwi machines (used only when meta-rz-isp is present) |
+| `dynamic-layers/meta-rz-isp/` | Used only when meta-rz-isp is in `bblayers.conf`: allow the meta-rz-isp recipes on OneKiwi machines, and enable the ISP nodes in the board DTS (`onekiwi-rzv2h-isp.dtsi`; without them the kernel oopses at boot in `match_fwnode`) |
 | `recipes-rtl8821au/` | RTL8821AU USB Wi-Fi driver (add `rtl8821au` to `IMAGE_INSTALL` to use) |
 | `recipes-userfiles/` | Sample audio files in `/home/root` (add `userfiles` to `IMAGE_INSTALL` to use) |
 

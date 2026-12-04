@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * OneKiwi RZ/V2H 4GB/8GB: ISP nodes (Mali-C55), used with meta-rz-isp.
+ *
+ * The isp, input_video_control and iq nodes are added to r9a09g057.dtsi
+ * by meta-rz-isp (0001-Input-Video-Control-driver.patch), disabled.
+ * Settings as in the working OneKiwi SDK 6.0 BSP: IMX415 (imx415a,
+ * i2c-gpio-6) on CSI20 / CRU0, preset mode 0. The board boots with or
+ * without the camera connected.
+ */
+
+&input_video_control {
+	crus = <&cru0>;
+	status = "okay";
+};
+
+&iq {
+	status = "okay";
+};
+
+&isp {
+	sensor-i2c = <&imx415a>;
+	sensor-default-preset-mode = <0>;
+	status = "okay";
+};
