@@ -16,3 +16,8 @@ SRC_URI:append:rzg3e-family = " \
 	file://0004-arm64-dts-renesas-r9a09g047e54-smarc-enable-LVDS-sup.patch \
 	file://0005-gpu-drm-bridge-Support-S2R-ITE-it6263.patch \
 "
+
+SRC_URI:append = " \
+	file://0001-net-stmmac-dwmac-renesas-gbeth-support-RX_CLK-runnin.patch \
+	file://0002-arm64-dts-renesas-r9a09g057-Add-snps-en-tx-lpi-clock.patch \
+"
