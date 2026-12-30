@@ -1003,7 +1003,6 @@
 &usb2_phy0 {
 	pinctrl-0 = <&usb20_pins>;
 	pinctrl-names = "default";
-	vbus-supply = <&reg_3p3v>;
 	status = "okay";
 };
 
